@@ -100,23 +100,30 @@ function ReadConfigAliases(config: ModuleScript) {
 }
 
 /**
- * Resolves the path of an alias: "./" and "../" start at the .config module's parent, "@game" at the DataModel
+ * Resolves the path of an alias: "./" and "../" start at the .config module's parent, "@game" at the DataModel,
+ * and another alias is looked up in the .config modules above this one
  * @param config the .config module that defines the alias
+ * @param alias the alias name, in lowercase
  * @param value the path the alias points at
+ * @param environment Environment handler object
  */
-function ResolveAliasPath(config: ModuleScript, value: string) {
+function ResolveAliasPath(config: ModuleScript, alias: string, value: string, environment?: Environment) {
 	const parts = value.split("/");
 	let current: Instance;
 
 	if (parts[0] === "@game") {
 		current = game;
+	} else if (parts[0].sub(1, 1) === "@") {
+		const target = parts[0].sub(2);
+		if (target.lower() === alias) error(`Alias "@${alias}" points at itself in: ${config.GetFullName()}`, 2);
+		current = ResolveAlias(config.Parent!, target, environment);
 	} else if ((parts[0] === "." || parts[0] === "..") && parts.size() > 1) {
 		current = config.Parent!;
 	} else {
 		error(`Invalid alias path "${value}" in: ${config.GetFullName()}`, 2);
 	}
 
-	for (let i = parts[0] === "@game" ? 1 : 0; i < parts.size(); i++) {
+	for (let i = parts[0].sub(1, 1) === "@" ? 1 : 0; i < parts.size(); i++) {
 		const part = parts[i];
 
 		if (part === "" || part === ".") {
@@ -150,7 +157,7 @@ function ResolveAlias(root: Instance, alias: string, environment?: Environment) 
 		if (config !== undefined && config.IsA("ModuleScript")) {
 			environment?.ListenDependency(config);
 			const value = ReadConfigAliases(config)?.get(name);
-			if (value !== undefined) return ResolveAliasPath(config, value);
+			if (value !== undefined) return ResolveAliasPath(config, name, value, environment);
 		}
 		ancestor = ancestor.Parent;
 	}
