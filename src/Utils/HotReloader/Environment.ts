@@ -57,6 +57,7 @@ export class Environment {
 
 	ListenDependency(module: ModuleScript) {
 		if (!this._ActiveConnections) return;
+		if (this._Listeners.has(module)) return;
 
 		const listener = module.GetPropertyChangedSignal("Source").Connect(() => {
 			if (!this._ActiveConnections) return;
