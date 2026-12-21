@@ -74,9 +74,20 @@ export async function LoadVirtualModule(module: ModuleScript, environment: Envir
 }
 
 /**
- * Reads the aliases a .config module defines, keyed by their lowercase name
+ * Whether the engine accepts an alias name: ASCII letters, digits, "_", "-" and ".", with one "@" allowed at the start,
+ * and not "", "." or ".."
+ * @param name the alias name, as the .config module writes it
+ */
+function IsValidAliasName(name: string) {
+	if (name === "" || name === "." || name === "..") return false;
+	return name.match("^@?[%w_%.%-]*$")[0] !== undefined;
+}
+
+/**
+ * Reads the aliases a .config module defines, keyed by their lowercase name. A name defined more than once in
+ * different case maps to false: the engine picks one of them by no rule that can be matched here
  * @param config the .config module
- * @returns the aliases, or undefined when the module doesn't return a valid config
+ * @returns the aliases, or undefined when the module doesn't return a valid config, which the engine skips too
  */
 function ReadConfigAliases(config: ModuleScript) {
 	const [chunk] = loadstring(ScriptEditorService.GetEditorSource(config), config.GetFullName());
@@ -91,12 +102,40 @@ function ReadConfigAliases(config: ModuleScript) {
 	const aliases = (luau as { aliases?: unknown }).aliases;
 	if (!typeIs(aliases, "table")) return;
 
-	const resolved = new Map<string, string>();
+	const resolved = new Map<string, false | string>();
 	for (const [name, value] of pairs(aliases as Map<unknown, unknown>)) {
-		if (!typeIs(name, "string") || !typeIs(value, "string")) return;
-		resolved.set(name.lower(), value);
+		if (!typeIs(name, "string") || !typeIs(value, "string") || !IsValidAliasName(name)) return;
+
+		const key = name.lower();
+		resolved.set(key, resolved.has(key) ? false : value);
 	}
 	return resolved;
+}
+
+/**
+ * Walks the parts of a path: "" and "." stay, ".." goes to the parent, anything else to the child of that name
+ * @param current the instance the path starts at
+ * @param parts the path split at "/"
+ * @param start index of the first part to walk
+ */
+function WalkPath(current: Instance, parts: string[], start: number) {
+	for (let i = start; i < parts.size(); i++) {
+		const part = parts[i];
+
+		if (part === "" || part === ".") {
+			// do nothing
+		} else if (part === "..") {
+			const parent = current.Parent;
+			if (parent === undefined) error(`No parent found in: ${current}`, 2);
+			current = parent;
+		} else {
+			const child = current.FindFirstChild(part);
+			if (child === undefined) error(`Unknown script ${part} in: ${current}`, 2);
+			current = child;
+		}
+	}
+
+	return current;
 }
 
 /**
@@ -107,57 +146,40 @@ function ReadConfigAliases(config: ModuleScript) {
  * @param value the path the alias points at
  * @param environment Environment handler object
  */
-function ResolveAliasPath(config: ModuleScript, alias: string, value: string, environment?: Environment) {
+function ResolveAliasPath(config: ModuleScript, alias: string, value: string, environment?: Environment): Instance {
 	const parts = value.split("/");
-	let current: Instance;
+	const start = parts[0];
 
-	if (parts[0] === "@game") {
-		current = game;
-	} else if (parts[0].sub(1, 1) === "@") {
-		const target = parts[0].sub(2);
-		if (target.lower() === alias) error(`Alias "@${alias}" points at itself in: ${config.GetFullName()}`, 2);
-		current = ResolveAlias(config.Parent!, target, environment);
-	} else if ((parts[0] === "." || parts[0] === "..") && parts.size() > 1) {
-		current = config.Parent!;
-	} else {
-		error(`Invalid alias path "${value}" in: ${config.GetFullName()}`, 2);
+	if (start === "@game") return WalkPath(game, parts, 1);
+
+	if (start.sub(1, 1) === "@") {
+		// the engine looks the alias up as written, so only a lowercase name matches
+		const target = start.sub(2);
+		if (target === alias) error(`Alias "@${alias}" points at itself in: ${config.GetFullName()}`, 2);
+		return WalkPath(ResolveAlias(config.Parent!, target, environment), parts, 1);
 	}
 
-	for (let i = parts[0].sub(1, 1) === "@" ? 1 : 0; i < parts.size(); i++) {
-		const part = parts[i];
+	if ((start === "." || start === "..") && parts.size() > 1) return WalkPath(config.Parent!, parts, 0);
 
-		if (part === "" || part === ".") {
-			// do nothing
-		} else if (part === "..") {
-			let parent = current.Parent;
-			if (parent === undefined) error(`No parent found in: ${current}`, 2);
-			current = parent;
-		} else {
-			const child = current.FindFirstChild(part);
-			if (child === undefined) error(`Unknown instance ${part} in: ${current}`, 2);
-			current = child;
-		}
-	}
-
-	return current;
+	error(`Invalid alias path "${value}" in: ${config.GetFullName()}`, 2);
 }
 
 /**
  * Finds what an alias points at, using the closest .config module above the requiring module that defines it
  * @param root module that is requiring
- * @param alias the alias name, without the @
+ * @param alias the alias name, without the @, matched against the lowercase names
  * @param environment Environment handler object, listens to every .config module read, so editing one reloads the story
  */
-function ResolveAlias(root: Instance, alias: string, environment?: Environment) {
-	const name = alias.lower();
+function ResolveAlias(root: Instance, alias: string, environment?: Environment): Instance {
 	let ancestor = root.Parent;
 
 	while (ancestor !== undefined) {
 		const config = ancestor.FindFirstChild(".config");
 		if (config !== undefined && config.IsA("ModuleScript")) {
 			environment?.ListenDependency(config);
-			const value = ReadConfigAliases(config)?.get(name);
-			if (value !== undefined) return ResolveAliasPath(config, name, value, environment);
+			const value = ReadConfigAliases(config)?.get(alias);
+			if (value === false) error(`Alias "@${alias}" is defined more than once in: ${config.GetFullName()}`, 2);
+			if (value !== undefined) return ResolveAliasPath(config, alias, value, environment);
 		}
 		ancestor = ancestor.Parent;
 	}
@@ -167,36 +189,19 @@ function ResolveAlias(root: Instance, alias: string, environment?: Environment) 
 
 export function ResolveStringPath(root: Instance, path: string, environment?: Environment) {
 	const parts = path.split("/");
-	let current: Instance = root.Parent!;
+	const start = parts[0].lower();
+	let current: Instance;
 
-	if (parts.size() === 0) error(`Invalid relative path: ${path}`, 2);
-	if (parts[0] !== "." && parts[0] !== ".." && parts[0].sub(1, 1) !== "@") {
+	if (start === "." || start === "..") {
+		current = WalkPath(root.Parent!, parts, 0);
+	} else if (start === "@self") {
+		current = WalkPath(root, parts, 1);
+	} else if (start === "@game") {
+		current = WalkPath(game, parts, 1);
+	} else if (start.sub(1, 1) === "@") {
+		current = WalkPath(ResolveAlias(root, start.sub(2), environment), parts, 1);
+	} else {
 		error(`Invalid path start: "${parts[0]}" in ${path}`, 2);
-	}
-
-	for (let i = 0; i < parts.size(); i++) {
-		const part = parts[i];
-		if (part === "") {
-			error(`Double slashes are not allowed in path: ${path}`, 2);
-		}
-
-		if (part === "..") {
-			let parent = current.Parent;
-			if (parent === undefined) error(`No parent found in: ${current}`, 2);
-			current = parent;
-		} else if (part === ".") {
-			// do nothing
-		} else if (part === "@self") {
-			current = root;
-		} else if (part === "@game") {
-			current = game;
-		} else if (i === 0 && part.sub(1, 1) === "@") {
-			current = ResolveAlias(root, part.sub(2), environment);
-		} else {
-			const child = current.FindFirstChild(part);
-			if (child === undefined) error(`Unknown script ${part} in: ${current}`, 2);
-			current = child;
-		}
 	}
 
 	if (current.IsA("ModuleScript") === false) {
