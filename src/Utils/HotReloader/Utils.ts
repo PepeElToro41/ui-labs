@@ -35,6 +35,12 @@ export function SetEnvironment(virtualModule: Callback, module: ModuleScript, en
 			if (resolved === undefined) {
 				error(`Could not resolve require ${dependency} in ${module}`, 2);
 			}
+			if (resolved.Name === ".config") {
+				error(
+					`Cannot require ${resolved.GetFullName()}: .config modules are configuration scripts and cannot be required directly`,
+					2
+				);
+			}
 
 			return environment.LoadDependency(resolved).expect();
 		},
@@ -84,27 +90,61 @@ function IsValidAliasName(name: string) {
 }
 
 /**
+ * The globals a .config module runs with, as in the engine: Luau's own, without Roblox's, read-only.
+ * `os` and `debug` keep only what the engine keeps, `print` prints nothing, and `typeof` names a vector "vector"
+ */
+const CONFIG_ENVIRONMENT = (() => {
+	const globals = getfenv() as unknown as Record<string, unknown>;
+	const luaType = globals.type as (value: unknown) => string;
+
+	const environment: Record<string, unknown> = {
+		os: table.freeze({ clock: os.clock, date: os.date, difftime: os.difftime, time: os.time }),
+		debug: table.freeze({ info: debug.info, traceback: debug.traceback }),
+		print: () => {},
+		typeof: (value: unknown) => (luaType(value) === "vector" ? "vector" : typeOf(value))
+	};
+	// prettier-ignore
+	const names = [
+		"_VERSION", "assert", "bit32", "buffer", "coroutine", "error", "gcinfo", "getfenv", "getmetatable", "ipairs",
+		"math", "newproxy", "next", "pairs", "pcall", "rawequal", "rawget", "rawlen", "rawset", "select", "setfenv",
+		"setmetatable", "string", "table", "tonumber", "tostring", "type", "unpack", "utf8", "vector", "xpcall"
+	];
+	for (const name of names) {
+		environment[name] = globals[name];
+	}
+	environment._G = environment;
+
+	return table.freeze(environment);
+})();
+
+export type ConfigAliases = ReadonlyMap<string, false | string>;
+const NO_ALIASES: ConfigAliases = new Map();
+
+/**
  * Reads the aliases a .config module defines, keyed by their lowercase name. A name defined more than once in
  * different case maps to false: the engine picks one of them by no rule that can be matched here
  * @param config the .config module
- * @returns the aliases, or undefined when the module doesn't return a valid config, which the engine skips too
+ * @returns the aliases, none when the module doesn't return a valid config, which the engine skips too
  */
-function ReadConfigAliases(config: ModuleScript) {
+export function ReadConfigAliases(config: ModuleScript): ConfigAliases {
 	const [chunk] = loadstring(ScriptEditorService.GetEditorSource(config), config.GetFullName());
-	if (chunk === undefined) return;
+	if (chunk === undefined) return NO_ALIASES;
 
-	const [success, result] = pcall(chunk);
-	if (!success || !typeIs(result, "table")) return;
+	// the engine runs a .config on a thread of its own, and a yield ends it
+	setfenv(chunk, CONFIG_ENVIRONMENT);
+	const thread = coroutine.create(chunk);
+	const [success, result] = coroutine.resume(thread);
+	if (!success || coroutine.status(thread) !== "dead" || !typeIs(result, "table")) return NO_ALIASES;
 
 	const luau = (result as { luau?: unknown }).luau;
-	if (!typeIs(luau, "table")) return;
+	if (!typeIs(luau, "table")) return NO_ALIASES;
 
 	const aliases = (luau as { aliases?: unknown }).aliases;
-	if (!typeIs(aliases, "table")) return;
+	if (!typeIs(aliases, "table")) return NO_ALIASES;
 
 	const resolved = new Map<string, false | string>();
 	for (const [name, value] of pairs(aliases as Map<unknown, unknown>)) {
-		if (!typeIs(name, "string") || !typeIs(value, "string") || !IsValidAliasName(name)) return;
+		if (!typeIs(name, "string") || !typeIs(value, "string") || !IsValidAliasName(name)) return NO_ALIASES;
 
 		const key = name.lower();
 		resolved.set(key, resolved.has(key) ? false : value);
@@ -168,7 +208,7 @@ function ResolveAliasPath(config: ModuleScript, alias: string, value: string, en
  * Finds what an alias points at, using the closest .config module above the requiring module that defines it
  * @param root module that is requiring
  * @param alias the alias name, without the @, matched against the lowercase names
- * @param environment Environment handler object, listens to every .config module read, so editing one reloads the story
+ * @param environment Environment handler object, reads each .config module once and listens to it, so editing one reloads the story
  */
 function ResolveAlias(root: Instance, alias: string, environment?: Environment): Instance {
 	let ancestor = root.Parent;
@@ -176,8 +216,8 @@ function ResolveAlias(root: Instance, alias: string, environment?: Environment):
 	while (ancestor !== undefined) {
 		const config = ancestor.FindFirstChild(".config");
 		if (config !== undefined && config.IsA("ModuleScript")) {
-			environment?.ListenDependency(config);
-			const value = ReadConfigAliases(config)?.get(alias);
+			const aliases = environment ? environment.GetConfigAliases(config) : ReadConfigAliases(config);
+			const value = aliases.get(alias);
 			if (value === false) error(`Alias "@${alias}" is defined more than once in: ${config.GetFullName()}`, 2);
 			if (value !== undefined) return ResolveAliasPath(config, alias, value, environment);
 		}

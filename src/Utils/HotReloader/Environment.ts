@@ -1,18 +1,22 @@
 import Signal from "@rbxts/lemon-signal";
 
-import { LoadVirtualModule } from "./Utils";
+import type { ConfigAliases } from "./Utils";
+
+import { LoadVirtualModule, ReadConfigAliases } from "./Utils";
 
 const HttpService = game.GetService("HttpService");
 
 type Dependencies = Map<ModuleScript, { Result: unknown }>;
 type DependencyLoaders = Map<ModuleScript, Promise<unknown>>;
 type Listeners = Map<ModuleScript, RBXScriptConnection>;
+type ConfigAliasesCache = Map<ModuleScript, ConfigAliases>;
 
 export class Environment {
 	private _ActiveConnections = true;
 	private _Dependencies: Dependencies = new Map();
 	private _DependencyLoaders: DependencyLoaders = new Map();
 	private _Listeners: Listeners = new Map();
+	private _ConfigAliases: ConfigAliasesCache = new Map();
 
 	readonly EnvironmentUID: string;
 	private _GlobalInjection?: Record<keyof any, unknown>;
@@ -57,13 +61,26 @@ export class Environment {
 
 	ListenDependency(module: ModuleScript) {
 		if (!this._ActiveConnections) return;
-		if (this._Listeners.has(module)) return;
 
 		const listener = module.GetPropertyChangedSignal("Source").Connect(() => {
 			if (!this._ActiveConnections) return;
 			this.OnDependencyChanged.Fire(module);
 		});
 		this._Listeners.set(module, listener);
+	}
+
+	/**
+	 * Reads the aliases of a .config module once for this environment, and listens to it so editing it reloads the story
+	 * @param config the .config module
+	 */
+	GetConfigAliases(config: ModuleScript) {
+		const cached = this._ConfigAliases.get(config);
+		if (cached !== undefined) return cached;
+
+		this.ListenDependency(config);
+		const aliases = ReadConfigAliases(config);
+		this._ConfigAliases.set(config, aliases);
+		return aliases;
 	}
 
 	LoadDependency<T = unknown>(dependency: ModuleScript): Promise<T> {
