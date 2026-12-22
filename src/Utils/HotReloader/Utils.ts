@@ -90,6 +90,15 @@ function IsValidAliasName(name: string) {
 }
 
 /**
+ * Whether the engine reserves an alias name: anything starting with "rbx" or "roblox", which it refuses to resolve
+ * however a .config defines it. "@rbx" is the engine's own built-in library namespace
+ * @param name the alias name, without the @, in lowercase
+ */
+function IsReservedAliasName(name: string) {
+	return name.sub(1, 3) === "rbx" || name.sub(1, 6) === "roblox";
+}
+
+/**
  * The globals a .config module runs with, as in the engine: Luau's own, without Roblox's, read-only.
  * `os` and `debug` keep only what the engine keeps, `print` prints nothing, and `typeof` names a vector "vector"
  */
@@ -239,7 +248,11 @@ export function ResolveStringPath(root: Instance, path: string, environment?: En
 	} else if (start === "@game") {
 		current = WalkPath(game, parts, 1);
 	} else if (start.sub(1, 1) === "@") {
-		current = WalkPath(ResolveAlias(root, start.sub(2), environment), parts, 1);
+		const alias = start.sub(2);
+		if (IsReservedAliasName(alias)) {
+			error(`Reserved alias "@${alias}" in ${path}: names starting with "rbx" or "roblox" are reserved by Roblox`, 2);
+		}
+		current = WalkPath(ResolveAlias(root, alias, environment), parts, 1);
 	} else {
 		error(`Invalid path start: "${parts[0]}" in ${path}`, 2);
 	}
