@@ -24,7 +24,7 @@ const Configs = {
 	Version: {
 		Mayor: 1,
 		Minor: 6,
-		Fix: 1,
+		Fix: 2,
 		CanaryCommit: "2fd2a11"
 	},
 
