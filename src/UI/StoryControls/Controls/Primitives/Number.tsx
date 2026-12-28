@@ -40,7 +40,8 @@ function NumberControl(props: ControlElementProps<PrimitiveControl<"Number">>) {
 	const ApplyAmount = useCallback(
 		(amount: number) => {
 			const clamped = math.clamp(amount, min, max);
-			const stepped = StepAmount(clamped, props.Control.Step, control.Min ?? 0);
+			//Rounding to the step can go past the max
+			const stepped = math.min(StepAmount(clamped, props.Control.Step, control.Min ?? 0), max);
 			if (stepped === props.Current) return;
 
 			props.Apply(stepped);
@@ -49,8 +50,9 @@ function NumberControl(props: ControlElementProps<PrimitiveControl<"Number">>) {
 	);
 	const SetDelta = useCallback(
 		(delta: number) => {
-			const proxy = proxyCurrent.getValue();
-			setProxyCurrent(proxy + delta * sensibility * 0.04);
+			const proxy = proxyCurrent.getValue() + delta * sensibility * 0.04;
+			//Without the clamp, dragging back does nothing until the overshoot is undone
+			setProxyCurrent(math.clamp(proxy, min, max));
 		},
 		[ApplyAmount, props.Current]
 	);
